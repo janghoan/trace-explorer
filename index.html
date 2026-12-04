@@ -131,6 +131,10 @@ tr.hl { background: var(--sel); }
 .src-load { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 4px 0 8px; font-size: 12px; }
 .btn-like { font: inherit; color: #fff; background: var(--accent); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
 .btn-like:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.run-ctl { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-top: 6px; }
+.run-chk { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.run-chk .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.run-ref { display: inline-flex; align-items: center; gap: 6px; }
 
 /* artifact page contract: side gutter, phone width */
 #side { padding-left: max(12px, env(safe-area-inset-left, 0px)); }
@@ -156,13 +160,14 @@ html, body { background: var(--surface-0); }
     </table>
   </aside>
   <main id="main">
-    <div class="snapshot-note">공개 데모 · mcf slice 2518, 2M 명령어 개발 run (warmup 1M) · fp_base = ICP 붙이고 trigger 끔, fp_icp = ICP 켬 · SPEC 소스 원문은 포함하지 않음 (가진 파일을 불러와 볼 수 있음)</div>
+    <div class="snapshot-note">공개 데모 · slice 2개: demo (오픈소스, MIT, 소스 포함, prefetcher 기본 vs stride만) · mcf 2518 (SPEC, 2M 명령어, fp_base vs fp_icp, 소스 원문은 라이선스 때문에 제외: 가진 파일을 불러와 볼 수 있음)</div>
     <div id="empty" class="muted">왼쪽에서 slice를 고르세요.</div>
     <section id="view" hidden>
       <header class="view-head">
         <div>
           <h2 id="slice-title"></h2>
           <div id="slice-sub" class="muted"></div>
+          <div id="run-ctl" class="run-ctl" hidden></div>
         </div>
         <div class="range-ctl">
           <span id="range-label" class="mono"></span>
@@ -524,15 +529,46 @@ html, body { background: var(--surface-0); }
 
 const $ = (s, el = document) => el.querySelector(s);
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const api = async (path) => {
+const apiRaw = async (path) => {
   if (window.XT_API) return window.XT_API(path);
   const r = await fetch(path);
   if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
   return r.json();
 };
+// Every slice answer goes through the run view: hidden runs drop out of run_order and the
+// reference becomes the chosen visible run.
+const api = async (path) => applyView(await apiRaw(path));
 
 const state = { sid: null, lo: 0, hi: null, by: 'func', func: null, pc: null, metric: 'mpki_l2',
-                sort: { key: 'ref_cycles', dir: -1 } };
+                sort: { key: 'ref_cycles', dir: -1 }, hiddenRuns: new Set(), refRun: null };
+
+function currentSlice() { return slices.find((x) => x.id === state.sid); }
+function visibleRuns(order) {
+  const v = order.filter((n) => !state.hiddenRuns.has(n));
+  return v.length ? v : order.slice(0, 1);
+}
+function effectiveRef(vis) {
+  const s = currentSlice();
+  if (state.refRun && vis.includes(state.refRun)) return state.refRun;
+  if (s && vis.includes(s.reference)) return s.reference;
+  return vis[0];
+}
+function applyView(obj) {
+  if (!obj || !Array.isArray(obj.run_order)) return obj;
+  const vis = visibleRuns(obj.run_order), ref = effectiveRef(vis);
+  obj.run_order = vis;
+  obj.reference = ref;
+  // timeline: speedup against the chosen reference (same instruction count per window, so an IPC ratio)
+  if (obj.x && obj.runs && obj.runs[ref] && obj.runs[ref].ipc) {
+    const ri = obj.runs[ref].ipc;
+    for (const n of vis) obj.runs[n].speedup = obj.runs[n].ipc.map((v, i) => (v != null && ri[i]) ? v / ri[i] : null);
+  }
+  // range table: cycle share against the chosen reference
+  if (obj.rows && obj.total_cycles && obj.total_cycles[ref] != null) {
+    for (const r of obj.rows) r.share = obj.total_cycles[ref] ? (r.runs[ref]?.cycles ?? 0) / obj.total_cycles[ref] : 0;
+  }
+  return obj;
+}
 let slices = [], tl = null, charts = [], rangeData = null, funcData = null, loadSeq = 0;
 
 const METRICS = { mpki_l1: 'L1D miss / 1k inst', mpki_l2: 'L2 miss / 1k inst', mpki_l3: 'L3 miss / 1k inst',
@@ -557,6 +593,8 @@ function writeHash() {
   if (state.func) p.set('f', state.func);
   if (state.pc) p.set('pc', state.pc);
   if (state.metric !== 'mpki_l2') p.set('m', state.metric);
+  if (state.hiddenRuns.size) p.set('hide', [...state.hiddenRuns].join(','));
+  if (state.refRun) p.set('ref', state.refRun);
   history.replaceState(null, '', '#' + p.toString());
 }
 function readHash() {
@@ -569,6 +607,8 @@ function readHash() {
   state.func = p.get('f');
   state.pc = p.get('pc');
   state.metric = METRICS[p.get('m')] ? p.get('m') : 'mpki_l2';
+  state.hiddenRuns = new Set((p.get('hide') || '').split(',').filter(Boolean));
+  state.refRun = p.get('ref');
 }
 
 // ---------- slice list ----------
@@ -602,6 +642,7 @@ async function selectSlice(sid, keepRange = false) {
   if (state.sid !== sid) {
     state.sid = sid;
     if (!keepRange) { state.lo = 0; state.hi = null; state.func = null; state.pc = null; }
+    if (!keepRange) { state.hiddenRuns = new Set(); state.refRun = null; state.win = null; state.selPc = null; pcSeries = null; }
   }
   renderSlices();
   const s = slices.find((x) => x.id === sid);
@@ -611,12 +652,49 @@ async function selectSlice(sid, keepRange = false) {
   $('#slice-sub').textContent = `기준 run: ${s.reference} · run: ` +
     s.runs.map((r) => `${r.name} IPC ${r.ipc.toFixed(3)}${r.name === s.reference ? '' : ' (' + fmtPct(r.speedup - 1) + ')'}`).join(' · ') +
     ` · 측정 구간 ${fmtInst(s.warm)}부터`;
+  renderRunCtl();
   await loadRange(state.lo, state.hi);
   if (state.func) openFunc(state.func, state.pc);
 }
 
 // ---------- timeline ----------
 function runColor(i) { return css(`--run-${Math.min(i + 1, 3)}`); }
+// a run keeps its colour whichever runs are shown: index in the slice's full run list
+function runColorOf(name) {
+  const s = currentSlice();
+  const i = s ? s.runs.findIndex((r) => r.name === name) : 0;
+  return runColor(Math.max(0, i));
+}
+
+function renderRunCtl() {
+  const s = currentSlice(), box = $('#run-ctl');
+  if (!s || s.runs.length < 2) { box.hidden = true; return; }
+  box.hidden = false;
+  const names = s.runs.map((r) => r.name), vis = visibleRuns(names), ref = effectiveRef(vis);
+  box.innerHTML = '<span class="muted">run:</span>' + names.map((n) => `
+    <label class="run-chk"><input type="checkbox" data-run="${esc(n)}" ${state.hiddenRuns.has(n) ? '' : 'checked'}>
+      <span class="sw" style="background:${runColorOf(n)}"></span><span class="mono">${esc(n)}</span></label>`).join('') +
+    (vis.length > 1 ? `<label class="run-ref"><span class="muted">기준</span>
+      <select id="ref-sel">${vis.map((n) => `<option value="${esc(n)}" ${n === ref ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>` : '');
+  box.querySelectorAll('input[data-run]').forEach((cb) => {
+    cb.onchange = () => {
+      const n = cb.dataset.run;
+      if (cb.checked) state.hiddenRuns.delete(n); else state.hiddenRuns.add(n);
+      if (state.hiddenRuns.size >= names.length) { state.hiddenRuns.delete(n); cb.checked = true; return; }   // keep at least one run
+      refreshView();
+    };
+  });
+  const rs = $('#ref-sel');
+  if (rs) rs.onchange = () => { state.refRun = rs.value; refreshView(); };
+}
+
+async function refreshView() {
+  writeHash();
+  renderRunCtl();
+  const win = state.win;
+  await loadRange(state.lo, state.hi);
+  if (win && !$('#win-panel').hidden) await loadWindow(win.lo, win.hi);
+}
 
 function funcColorMap() {
   const m = {};
@@ -727,7 +805,7 @@ function buildCharts() {
   const others = order.filter((n) => n !== ref);
   if (!state.stackRun || !order.includes(state.stackRun)) state.stackRun = ref;
   const lineSeries = (names, fmt) => names.map((n) => ({
-    label: n, stroke: runColor(order.indexOf(n)), width: 2,
+    label: n, stroke: runColorOf(n), width: 2,
     points: { show: false }, value: (u, v) => v == null ? '–' : fmt(v),
   }));
   const els = { ipc: $('#chart-ipc'), stack: $('#chart-stack'), pc: $('#chart-pc'), spd: $('#chart-spd'), met: $('#chart-mpki') };
@@ -914,7 +992,7 @@ function renderTable() {
   let h1 = `<tr><th class="grp" colspan="${lead.length}"></th>`;
   let h2 = '<tr>' + lead.map((c, i) => th(c.key, c.label, i ? 'num' : '')).join('');
   for (const n of order) {
-    h1 += `<th class="grp" colspan="${COLS_FUNC.length}"><span class="sw" style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${runColor(order.indexOf(n))}"></span> ${esc(n)}${n === ref ? ' (기준)' : ''}</th>`;
+    h1 += `<th class="grp" colspan="${COLS_FUNC.length}"><span class="sw" style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${runColorOf(n)}"></span> ${esc(n)}${n === ref ? ' (기준)' : ''}</th>`;
     h2 += COLS_FUNC.map((c) => th(`${n}|${c.key}`, c.label)).join('');
   }
   if (others.length) {
