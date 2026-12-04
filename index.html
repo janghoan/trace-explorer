@@ -128,6 +128,9 @@ tr.hl { background: var(--sel); }
 .chart { cursor: crosshair; }
 #src-table td.g.pos { color: var(--good); }
 #src-table td.g.neg { color: var(--critical); }
+.src-load { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 4px 0 8px; font-size: 12px; }
+.btn-like { font: inherit; color: #fff; background: var(--accent); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+.btn-like:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* artifact page contract: side gutter, phone width */
 #side { padding-left: max(12px, env(safe-area-inset-left, 0px)); }
@@ -153,7 +156,7 @@ html, body { background: var(--surface-0); }
     </table>
   </aside>
   <main id="main">
-    <div class="snapshot-note">공개 데모 · mcf slice 2518, 2M 명령어 개발 run (warmup 1M) · fp_base = ICP 붙이고 trigger 끔, fp_icp = ICP 켬 · 소스 원문은 라이선스 때문에 빠져 있음</div>
+    <div class="snapshot-note">공개 데모 · mcf slice 2518, 2M 명령어 개발 run (warmup 1M) · fp_base = ICP 붙이고 trigger 끔, fp_icp = ICP 켬 · SPEC 소스 원문은 포함하지 않음 (가진 파일을 불러와 볼 수 있음)</div>
     <div id="empty" class="muted">왼쪽에서 slice를 고르세요.</div>
     <section id="view" hidden>
       <header class="view-head">
@@ -469,6 +472,34 @@ html, body { background: var(--surface-0); }
     }
     return { pc: pcHex, x, share };
   }
+
+  // Fill redacted source excerpts from files the viewer picks; nothing leaves the browser.
+  async function loadLocalSources(files) {
+    await load();
+    const byName = new Map();
+    for (const f of files) byName.set(f.name, f);
+    let n = 0;
+    for (const s of DATA.slices) {
+      for (const [name, src] of Object.entries(s.sources)) {
+        if (!src.redacted) continue;
+        const f = byName.get(name.split('/').pop());
+        if (!f) continue;
+        const text = (await f.text()).split(/\r?\n/);
+        src.lines = text.slice(src.first - 1, src.first - 1 + src.lines.length);
+        src.redacted = false;
+        n++;
+      }
+    }
+    return n;
+  }
+  function redactedNames() {
+    if (!DATA) return [];
+    const out = new Set();
+    for (const s of DATA.slices) for (const [name, src] of Object.entries(s.sources)) if (src.redacted) out.add(name.split('/').pop());
+    return [...out].sort();
+  }
+  window.XT_LOAD_SOURCES = loadLocalSources;
+  window.XT_REDACTED_SOURCES = redactedNames;
 
   window.XT_STATIC = true;
   window.XT_API = async function (path) {
@@ -975,6 +1006,7 @@ const SRC_EXTRA = {
 };
 
 function renderSource(d) {
+  document.querySelectorAll('.src-load').forEach((x) => x.remove());
   const ref = d.reference, order = d.run_order, others = order.filter((n) => n !== ref);
   const src = d.source;
   $('#src-pane').hidden = !src;
@@ -985,9 +1017,22 @@ function renderSource(d) {
   $('#func-note').textContent = '소스 줄을 누르면 그 줄의 명령어가, 명령어를 누르면 그 소스 줄이 강조됩니다. 왼쪽 회색 칸의 막대 = 기준 run에서 함수 안 cycles 비중.';
   const extraKey = SRC_EXTRA[state.srcExtra] ? state.srcExtra : 'none';
   const [, getX, fmtX] = SRC_EXTRA[extraKey];
-  $('#src-file').innerHTML = `<span>${esc(src.file)}${src.redacted ? ' (공개판: 소스 원문은 빠져 있고 줄 번호와 숫자만 있음)' : src.readable ? '' : ' (파일을 읽을 수 없음)'}</span>
+  $('#src-file').innerHTML = `<span>${esc(src.file)}${src.redacted ? ' (소스 원문 없음: 아래에서 파일을 불러오면 표시됩니다)' : src.readable ? '' : ' (파일을 읽을 수 없음)'}</span>
     <select id="src-extra">${Object.entries(SRC_EXTRA).map(([k, [l]]) => `<option value="${k}" ${k === extraKey ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
   $('#src-extra').onchange = (e) => { state.srcExtra = e.target.value; renderSource(d); };
+  if (src.redacted && window.XT_LOAD_SOURCES) {
+    const names = window.XT_REDACTED_SOURCES();
+    const box = document.createElement('div');
+    box.className = 'src-load';
+    box.innerHTML = `<label class="btn-like">소스 파일 불러오기<input id="src-files" type="file" multiple accept=".c,.h,.cc,.cpp,.hh,.hpp,.C" hidden></label>
+      <span class="muted">필요한 파일: ${names.map(esc).join(', ')}. 고른 파일은 이 브라우저 안에서만 읽고 어디에도 올리지 않습니다.</span>`;
+    $('#src-file').after(box);
+    $('#src-files').onchange = async (e) => {
+      const n = await window.XT_LOAD_SOURCES(e.target.files);
+      box.querySelector('.muted').textContent = n ? `${n}개 파일을 불러왔습니다.` : '이름이 맞는 파일이 없습니다. 위 목록의 파일을 고르세요.';
+      if (n && state.func) openFunc(state.func, state.pc);
+    };
+  }
   let h = `<tr><th class="g num" title="기준 run ${esc(ref)}의 cycles">cycles</th>`;
   for (const n of others) h += `<th class="g num" title="${esc(n)} − ${esc(ref)}">Δ ${esc(n)}</th>`;
   if (getX) for (const n of order) h += `<th class="g num">${esc(SRC_EXTRA[extraKey][0])} <span class="muted">${esc(n)}</span></th>`;
