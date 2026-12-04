@@ -926,6 +926,16 @@ function renderTable() {
   }
 }
 
+// scroll a row into view inside its own table box, never the page
+function scrollInWrap(row, center) {
+  const w = row && row.closest('.tbl-wrap');
+  if (!w) return;
+  const top = row.offsetTop, h = row.offsetHeight;
+  if (center) w.scrollTop = Math.max(0, top - (w.clientHeight - h) / 2);
+  else if (top < w.scrollTop) w.scrollTop = top - 30;
+  else if (top + h > w.scrollTop + w.clientHeight) w.scrollTop = top + h - w.clientHeight + 4;
+}
+
 // ---------- function panel ----------
 const DIS_COLS = [['cycles', 'cycles', fmtN], ['cpi', 'CPI', (v) => v == null ? '–' : v.toFixed(2)],
                   ['miss_l1', 'L1 miss', fmtN], ['miss_l2', 'L2 miss', fmtN]];
@@ -943,7 +953,7 @@ function highlightPcs(pcs, scroll) {
     tr.classList.toggle('hl', on);
     if (on && !first) first = tr;
   });
-  if (scroll && first) first.scrollIntoView({ block: 'nearest' });
+  if (scroll && first) scrollInWrap(first, false);
 }
 function highlightLine(line, scroll) {
   let row = null;
@@ -952,7 +962,7 @@ function highlightLine(line, scroll) {
     tr.classList.toggle('hl', on);
     if (on) row = tr;
   });
-  if (scroll && row) row.scrollIntoView({ block: 'nearest' });
+  if (scroll && row) scrollInWrap(row, false);
 }
 
 const SRC_EXTRA = {
@@ -1050,7 +1060,7 @@ async function openFunc(name, pc) {
     };
     tb.appendChild(tr);
   }
-  if (selRow) selRow.scrollIntoView({ block: 'center' });
+  if (selRow) scrollInWrap(selRow, true);
   if (selLine != null) highlightLine(selLine, true);
 }
 
